@@ -112,7 +112,7 @@ The server never stores your password or 2FA tokens. It relies on SSH's **Contro
 ### Supported clusters
 
 - **TACC Lonestar6** ✓ (primary target)
-- **TACC Frontera** ✓ (change hostname in setup)
+- **TACC Frontera** ✓ (add it as a second cluster with `setup.py`)
 - **TACC Stampede3** ✓
 - Any SLURM cluster with `squeue` / `sbatch` / `sacct` ✓
 - PBS/Torque ✗ (would need `qstat`/`qsub` variants)
@@ -124,7 +124,7 @@ The server never stores your password or 2FA tokens. It relies on SSH's **Contro
 ### Step 1: Clone this repo
 
 ```bash
-git clone https://github.com/Devanshpandey/tacc-mcp-bio.git
+git clone https://github.com/Narasimhan-Lab/tacc-mcp-bio.git
 cd tacc-mcp-bio
 ```
 
@@ -153,12 +153,19 @@ It writes two things:
 **`~/.tacc_mcp.json`** — the server config:
 ```json
 {
-  "hpc_host":    "tacc",
-  "hpc_user":    "jsmith",
-  "project_dir": "/work/12345/jsmith/my-project",
-  "logs_subdir": "logs/runs"
+  "default_system": "ls6",
+  "systems": {
+    "ls6": {
+      "hpc_host":    "tacc",
+      "hpc_user":    "jsmith",
+      "project_dir": "/work/12345/jsmith/my-project",
+      "logs_subdir": "logs/runs"
+    }
+  }
 }
 ```
+
+Run the wizard again to add a second cluster (see [Multiple clusters](#multiple-clusters)).
 
 **`~/.ssh/config`** — SSH ControlMaster block:
 ```
@@ -550,12 +557,20 @@ Claude: → writes a complete fgsea R script using the DESeq2 ranked gene list
 
 ```json
 {
-  "hpc_host":    "tacc",
-  "hpc_user":    "jsmith",
-  "project_dir": "/work/12345/jsmith/my-project",
-  "logs_subdir": "logs/runs"
+  "default_system": "ls6",
+  "systems": {
+    "ls6": {
+      "hpc_host":    "tacc",
+      "hpc_user":    "jsmith",
+      "project_dir": "/work/12345/jsmith/my-project",
+      "logs_subdir": "logs/runs",
+      "account":     "ABC-12345"
+    }
+  }
 }
 ```
+
+Each entry under `systems` is one cluster and takes these keys:
 
 | Key | Required | Default | Description |
 |---|---|---|---|
@@ -564,7 +579,43 @@ Claude: → writes a complete fgsea R script using the DESeq2 ranked gene list
 | `project_dir` | ✓ | — | Absolute path to your project root on the cluster. |
 | `logs_subdir` | | `logs/runs` | Subfolder under `project_dir` where pipeline run log directories live. |
 
-> **Backwards compatibility:** `tacc_host` and `tacc_user` are also accepted as aliases for `hpc_host` and `hpc_user`.
+| `account` | | — | SLURM allocation that `submit_analysis` passes to `sbatch --account`. If unset, the line is omitted and SLURM uses your default allocation. |
+
+`default_system` names the cluster used when a tool is called without a `system` argument.
+
+> **Backwards compatibility:** `tacc_host` and `tacc_user` are also accepted as aliases for `hpc_host` and `hpc_user`. The older flat format, with these keys at the top level and no `systems` block, still works and is treated as a single cluster named `default`.
+
+### Multiple clusters
+
+One config can hold several clusters. Run `python3 setup.py` once per cluster; each run adds an entry and keeps the existing ones:
+
+```json
+{
+  "default_system": "ls6",
+  "systems": {
+    "ls6": {
+      "hpc_host":    "tacc",
+      "hpc_user":    "jsmith",
+      "project_dir": "/work/12345/jsmith/my-project"
+    },
+    "frontera": {
+      "hpc_host":    "frontera",
+      "hpc_user":    "jsmith",
+      "project_dir": "/work2/12345/jsmith/frontera/my-project"
+    }
+  }
+}
+```
+
+Every tool except `get_started` takes an optional `system` argument:
+
+```python
+job_status()                      # default cluster
+job_status(system="frontera")     # a named cluster
+submit_analysis(script="...", memory="", system="frontera")
+```
+
+Each cluster needs its own `Host` block in `~/.ssh/config` (the wizard adds it) and its own open SSH session.
 
 ### `~/.ssh/config` block
 
@@ -631,10 +682,15 @@ Or create it manually:
 ```bash
 cat > ~/.tacc_mcp.json << 'EOF'
 {
-  "hpc_host":    "tacc",
-  "hpc_user":    "YOUR_USERNAME",
-  "project_dir": "/work/XXXXX/YOUR_USERNAME/your-project",
-  "logs_subdir": "logs/runs"
+  "default_system": "ls6",
+  "systems": {
+    "ls6": {
+      "hpc_host":    "tacc",
+      "hpc_user":    "YOUR_USERNAME",
+      "project_dir": "/work/XXXXX/YOUR_USERNAME/your-project",
+      "logs_subdir": "logs/runs"
+    }
+  }
 }
 EOF
 ```
@@ -711,16 +767,15 @@ The server uses only POSIX-standard tools: `ssh`, `scp`, `rsync`, `squeue`, `sba
 
 ### Minimal changes for a different cluster
 
-1. Update `~/.tacc_mcp.json` — point `hpc_host` to your cluster's SSH alias
-2. Update `setup.py` — change the default hostname
-3. That's it for basic functionality
+1. Run `python3 setup.py` and enter your cluster's hostname, or add an entry under `systems` in `~/.tacc_mcp.json` by hand
+2. That's it for basic functionality
 
 ### Per-cluster notes
 
 | Cluster | Notes |
 |---|---|
 | TACC Lonestar6 | Default target. `normal` partition, `$WORK` storage |
-| TACC Frontera | Change hostname to `frontera.tacc.utexas.edu`. Use `development`/`normal` partitions |
+| TACC Frontera | Hostname `frontera.tacc.utexas.edu`. Use `development`/`normal` partitions. Pass `memory=""` to `submit_analysis`: Frontera rejects `--mem` |
 | TACC Stampede3 | Change hostname to `stampede3.tacc.utexas.edu` |
 | Non-TACC SLURM | Update hostname, username, and `partition` in `submit_analysis()` calls |
 
@@ -758,7 +813,6 @@ Useful additions not yet implemented:
 - `transfer_progress()` — rsync with live progress for large directories
 - `environment_check()` — verify conda/module environment on the cluster
 - PBS/Torque support — `qstat`/`qsub` variants of the SLURM tools
-- Multi-cluster support — multiple HPC systems in one config
 
 ---
 

@@ -13,6 +13,22 @@ Required fields:
 
 Optional fields:
   logs_subdir  — subfolder under project_dir for run logs  (default: "logs/runs")
+  account      — SLURM allocation passed to sbatch --account (default: none,
+                 SLURM then uses your default allocation)
+
+Several clusters in one config (optional):
+  {
+    "default_system": "ls6",
+    "systems": {
+      "ls6":      {"hpc_host": "tacc",     "hpc_user": "jsmith",
+                   "project_dir": "/work/12345/jsmith/my-project"},
+      "frontera": {"hpc_host": "frontera", "hpc_user": "jsmith",
+                   "project_dir": "/work2/12345/jsmith/frontera/my-project"}
+    }
+  }
+Every tool accepts an optional `system` argument ("ls6", "frontera", ...).
+When omitted, `default_system` is used. The flat single-cluster format above
+is still accepted and is treated as one system named "default".
 
 First time? Call:  get_started()
 """
@@ -20,6 +36,7 @@ First time? Call:  get_started()
 import subprocess
 import json
 import textwrap
+from contextvars import ContextVar
 from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 
@@ -43,45 +60,91 @@ def _cfg() -> dict | None:
         return None
 
 
-def _require_cfg() -> tuple[dict | None, str]:
-    """Return (config, error_message). error_message is empty string on success."""
+# The system (cluster) the current tool call is addressed to. Set by
+# _require_cfg() at the top of every tool, read by the helpers below.
+_ACTIVE: ContextVar[dict | None] = ContextVar("active_system", default=None)
+
+
+def _systems() -> dict:
+    """Return {system_name: system_config}. A flat config is one system, "default"."""
     cfg = _cfg()
-    if cfg is None:
+    if not cfg:
+        return {}
+    if isinstance(cfg.get("systems"), dict) and cfg["systems"]:
+        return cfg["systems"]
+    if cfg.get("hpc_host") or cfg.get("tacc_host"):
+        return {"default": cfg}
+    return {}
+
+
+def _default_system() -> str:
+    systems = _systems()
+    if not systems:
+        return ""
+    name = (_cfg() or {}).get("default_system", "")
+    return name if name in systems else next(iter(systems))
+
+
+def _require_cfg(system: str = "") -> tuple[dict | None, str]:
+    """
+    Resolve `system` (empty = default system) and make it the active one.
+    Returns (system_config, error_message). error_message is empty on success.
+    """
+    _ACTIVE.set(None)
+    if _cfg() is None:
         return None, (
             "No config found at ~/.tacc_mcp.json.\n"
             "Run setup once:  python3 /path/to/tacc-mcp-bio/setup.py\n"
             "Or call get_started() for a step-by-step guide."
         )
+    systems = _systems()
+    if not systems:
+        return None, f"No cluster is defined in {CONFIG_PATH}. Run setup.py."
+    name = (system or "").strip() or _default_system()
+    if name not in systems:
+        return None, (
+            f"Unknown system '{name}'. Available systems: {', '.join(systems)} "
+            f"(default: {_default_system()})."
+        )
+    sc = dict(systems[name])
     # Accept both old key names (tacc_host/tacc_user) and new generic ones
-    host_key = "hpc_host" if "hpc_host" in cfg else "tacc_host"
-    user_key = "hpc_user" if "hpc_user" in cfg else "tacc_user"
+    host_key = "hpc_host" if "hpc_host" in sc else "tacc_host"
+    user_key = "hpc_user" if "hpc_user" in sc else "tacc_user"
     for key in (host_key, user_key, "project_dir"):
-        if not cfg.get(key):
-            return None, f"Config is missing required key '{key}' in {CONFIG_PATH}."
-    return cfg, ""
+        if not sc.get(key):
+            where = f"system '{name}'" if "systems" in (_cfg() or {}) else "Config"
+            return None, f"{where} is missing required key '{key}' in {CONFIG_PATH}."
+    sc["name"] = name
+    _ACTIVE.set(sc)
+    return sc, ""
+
+
+def _active() -> dict | None:
+    """The system the current tool call resolved, else the default system."""
+    return _ACTIVE.get() or _require_cfg()[0]
 
 
 def _host() -> str:
-    cfg, _ = _require_cfg()
-    if not cfg:
+    sc = _active()
+    if not sc:
         return ""
-    return cfg.get("hpc_host") or cfg.get("tacc_host", "")
+    return sc.get("hpc_host") or sc.get("tacc_host", "")
 
 def _user() -> str:
-    cfg, _ = _require_cfg()
-    if not cfg:
+    sc = _active()
+    if not sc:
         return ""
-    return cfg.get("hpc_user") or cfg.get("tacc_user", "")
+    return sc.get("hpc_user") or sc.get("tacc_user", "")
 
 def _project() -> str:
-    cfg, _ = _require_cfg()
-    return cfg["project_dir"].rstrip("/") if cfg else ""
+    sc = _active()
+    return sc["project_dir"].rstrip("/") if sc else ""
 
 def _logs_dir() -> str:
-    cfg, _ = _require_cfg()
-    if not cfg:
+    sc = _active()
+    if not sc:
         return ""
-    sub = cfg.get("logs_subdir", "logs/runs")
+    sub = sc.get("logs_subdir", "logs/runs")
     return f"{_project()}/{sub}"
 
 
@@ -150,6 +213,10 @@ def get_started() -> str:
     config_status = "✓  Config found" if cfg else f"✗  Config missing ({CONFIG_PATH})"
     ssh_ok = _ssh("echo OK").get("ok", False) if cfg else False
     host_alias = _host() or "<alias>"
+    default_name = _default_system()
+    systems_status = ", ".join(
+        f"{n} (default)" if n == default_name else n for n in _systems()
+    ) or "none configured"
     ssh_status = "✓  SSH ControlMaster is live" if ssh_ok else f"✗  SSH not connected — run: ssh {host_alias}"
 
     return textwrap.dedent(f"""
@@ -164,6 +231,7 @@ def get_started() -> str:
     ── CURRENT STATUS ──────────────────────────────────────────────────
       {config_status}
       {ssh_status}
+      Systems: {systems_status}
 
     ── STEP 1: ONE-TIME SETUP (if config is missing) ───────────────────
       Run the interactive wizard in your terminal:
@@ -229,6 +297,16 @@ def get_started() -> str:
         run_remote_script(script)  — run a short script on the login node
         gwas_top_hits(file)        — extract top GWAS hits inline
 
+    ── MORE THAN ONE CLUSTER ───────────────────────────────────────────
+      Run setup.py once per cluster; each run adds a system to the config.
+      Every tool takes an optional system argument:
+
+        job_status(system="frontera")
+        check_connection(system="ls6")
+
+      Without it, the default system is used. Each cluster needs its own
+      SSH session (ssh <its alias>).
+
     ── COMMON WORKFLOWS ────────────────────────────────────────────────
 
       "Are my jobs running?"
@@ -263,21 +341,23 @@ def get_started() -> str:
 # ══════════════════════════════════════════════════════════════════════════════
 
 @mcp.tool()
-def check_connection() -> str:
+def check_connection(system: str = "") -> str:
     """
     Check whether the SSH ControlMaster session to the HPC cluster is alive.
     Also shows hostname, username, and current system load.
     If not connected, prints the exact command needed to open a session.
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
     r = _ssh("echo OK && hostname && whoami && uptime")
     if r["ok"]:
-        return f"Connected to HPC ({_host()}):\n{r['stdout'].strip()}"
+        return f"Connected to HPC ({cfg['name']} via {_host()}):\n{r['stdout'].strip()}"
     return (
-        f"Not connected to HPC.\n\n"
+        f"Not connected to HPC ({cfg['name']}).\n\n"
         f"Open a session with:  ssh {_host()}\n"
         f"(Enter your password + MFA token if required — stays open 4 hours)\n\n"
         f"SSH error: {r['stderr'].strip()}"
@@ -289,12 +369,14 @@ def check_connection() -> str:
 # ══════════════════════════════════════════════════════════════════════════════
 
 @mcp.tool()
-def job_status() -> str:
+def job_status(system: str = "") -> str:
     """
     Show all SLURM jobs currently in the queue for this user
     (pending and running), with state, elapsed time, and wait reason.
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -313,13 +395,15 @@ def job_status() -> str:
 
 
 @mcp.tool()
-def job_history(days: int = 3) -> str:
+def job_history(days: int = 3, system: str = "") -> str:
     """
     Show recently completed, failed, or cancelled SLURM jobs.
     days: how many days back to search (default 3).
     Useful for diagnosing what happened to a job that is no longer in the queue.
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -340,14 +424,16 @@ def job_history(days: int = 3) -> str:
 
 
 @mcp.tool()
-def job_details(job_id: str) -> str:
+def job_details(job_id: str, system: str = "") -> str:
     """
     Show full SLURM details for a specific job ID.
     Includes working directory, script path, stdout/stderr paths, resource usage.
     Useful for tracking down log files for a specific job.
     job_id: numeric SLURM job ID (e.g. "3210174")
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -360,13 +446,15 @@ def job_details(job_id: str) -> str:
 
 
 @mcp.tool()
-def cancel_jobs(job_ids: str) -> str:
+def cancel_jobs(job_ids: str, system: str = "") -> str:
     """
     Cancel one or more SLURM jobs by ID.
     job_ids: space-separated list of job IDs, e.g. "3210158 3210159 3210160".
     Array jobs can be cancelled with their base ID, e.g. "3210160" cancels all 3210160_*.
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -382,7 +470,7 @@ def cancel_jobs(job_ids: str) -> str:
 # ══════════════════════════════════════════════════════════════════════════════
 
 @mcp.tool()
-def pipeline_status(run_id: str = "") -> str:
+def pipeline_status(run_id: str = "", system: str = "") -> str:
     """
     Show the status of a pipeline run by cross-referencing the manifest.tsv
     (written at submission) with the live SLURM queue and sacct history.
@@ -390,8 +478,10 @@ def pipeline_status(run_id: str = "") -> str:
 
     manifest.tsv format (tab-separated, written by your pipeline's submission script):
       step\\tscript\\tjob_id
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -456,12 +546,14 @@ def pipeline_status(run_id: str = "") -> str:
 
 
 @mcp.tool()
-def list_runs() -> str:
+def list_runs(system: str = "") -> str:
     """
     List all pipeline run directories in the logs folder, newest first.
     Shows the run ID (timestamp), file count, and a summary line from run_all.log.
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -480,14 +572,16 @@ def list_runs() -> str:
 
 
 @mcp.tool()
-def run_pipeline(script: str = "run_all.sh", args: str = "") -> str:
+def run_pipeline(script: str = "run_all.sh", args: str = "", system: str = "") -> str:
     """
     Submit a pipeline script on the HPC as a background nohup job.
     script: path relative to project_dir, or absolute path. Defaults to run_all.sh.
     args:   extra arguments passed to the script (e.g. "--step 3 --samples samples.txt").
     Returns the nohup log path and the process ID so you can track it.
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -510,6 +604,7 @@ def check_outputs(
     path: str = "",
     pattern: str = "",
     paths: str = "",
+    system: str = "",
 ) -> str:
     """
     Check whether expected output files or directories exist on the HPC cluster.
@@ -525,8 +620,10 @@ def check_outputs(
       check_outputs(path="/work/.../results/")
       check_outputs(path="/work/.../results/", pattern="*.vcf.gz")
       check_outputs(paths="/work/.../results/sample1.bam, /work/.../results/sample1.bai")
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -568,13 +665,15 @@ def check_outputs(
 # ══════════════════════════════════════════════════════════════════════════════
 
 @mcp.tool()
-def list_dir(path: str = "") -> str:
+def list_dir(path: str = "", system: str = "") -> str:
     """
     List the contents of a directory on the HPC cluster (ls -lh).
     path: absolute path on HPC. Defaults to the project root.
     Useful for browsing results, data, or any remote directory.
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -589,6 +688,7 @@ def read_file(
     head_lines: int = 0,
     tail_lines: int = 0,
     max_lines: int = 200,
+    system: str = "",
 ) -> str:
     """
     Read a file on the HPC cluster. Works for any text file — logs, TSVs, scripts, configs.
@@ -602,8 +702,10 @@ def read_file(
       read_file("/work/.../results/multiqc_report.txt")
       read_file("/work/.../logs/align.log", tail_lines=50)
       read_file("/work/.../scripts/run_all.sh", head_lines=80)
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -620,12 +722,14 @@ def read_file(
 
 
 @mcp.tool()
-def list_logs(run_id: str = "") -> str:
+def list_logs(run_id: str = "", system: str = "") -> str:
     """
     List log files for a pipeline run, sorted by modification time.
     run_id: timestamp folder name. Defaults to the most recent run.
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -648,6 +752,7 @@ def read_log(
     run_id: str = "",
     tail_lines: int = 100,
     stream: str = "both",
+    system: str = "",
 ) -> str:
     """
     Read (tail) a SLURM log file from the HPC cluster.
@@ -662,8 +767,10 @@ def read_log(
       read_log(step="align")
       read_log(step="variant_call", stream="err")
       read_log(path="/work/.../logs/runs/20260606_080012/qc_3210178_1.out")
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -709,7 +816,7 @@ def read_log(
 
 
 @mcp.tool()
-def grep_file(pattern: str, path: str, context_lines: int = 2) -> str:
+def grep_file(pattern: str, path: str, context_lines: int = 2, system: str = "") -> str:
     """
     Search for a pattern in a remote file on the HPC cluster (grep).
     pattern:       grep regex pattern (e.g. "ERROR", "COMPLETED", "Warning")
@@ -720,8 +827,10 @@ def grep_file(pattern: str, path: str, context_lines: int = 2) -> str:
       grep_file("ERROR", "/work/.../logs/runs/20260606/align*.err")
       grep_file("Pass", "/work/.../results/qc/multiqc_data/multiqc_general_stats.txt")
       grep_file("FAIL", "/work/.../logs/*.err")
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -737,13 +846,15 @@ def grep_file(pattern: str, path: str, context_lines: int = 2) -> str:
 # ══════════════════════════════════════════════════════════════════════════════
 
 @mcp.tool()
-def disk_usage() -> str:
+def disk_usage(system: str = "") -> str:
     """
     Show filesystem quota and usage on the HPC cluster.
     Reports $HOME, $WORK, and $SCRATCH usage and quota.
     Check this before starting a large analysis that will generate many files.
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -759,13 +870,15 @@ def disk_usage() -> str:
 
 
 @mcp.tool()
-def node_load() -> str:
+def node_load(system: str = "") -> str:
     """
     Show current login node CPU and memory usage on the HPC cluster.
     Useful to check whether a login node is overloaded before running
     a lightweight interactive command.
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -774,9 +887,13 @@ def node_load() -> str:
 
 
 @mcp.tool()
-def git_status() -> str:
-    """Show git status and the 5 most recent commits in the project on the HPC cluster."""
-    cfg, err = _require_cfg()
+def git_status(system: str = "") -> str:
+    """
+    Show git status and the 5 most recent commits in the project on the HPC cluster.
+    system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
+    """
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -791,13 +908,15 @@ def git_status() -> str:
 
 
 @mcp.tool()
-def git_pull() -> str:
+def git_pull(system: str = "") -> str:
     """
     Pull the latest code from the remote repository into the project on the HPC cluster.
     Run this after pushing changes from your local machine so the cluster has the
     latest scripts before you submit a pipeline job.
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -814,7 +933,7 @@ def git_pull() -> str:
 # ══════════════════════════════════════════════════════════════════════════════
 
 @mcp.tool()
-def run_command(command: str, timeout: int = 120) -> str:
+def run_command(command: str, timeout: int = 120, system: str = "") -> str:
     """
     Run any shell command on the HPC login node (non-interactive bash).
     Use for anything not covered by the other tools.
@@ -827,8 +946,10 @@ def run_command(command: str, timeout: int = 120) -> str:
       run_command("wc -l /work/.../data/samples/*.fastq.gz")
       run_command("find /work/.../results -name '*.vcf.gz' | wc -l")
       run_command("conda env list")
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -897,6 +1018,7 @@ def _rsync(remote_path: str, local_path: str) -> dict:
 def fetch_file(
     remote_path: str,
     local_path: str = "",
+    system: str = "",
 ) -> str:
     """
     Copy a single file from the HPC cluster to your local machine via scp.
@@ -910,8 +1032,10 @@ def fetch_file(
       fetch_file("/work/.../results/multiqc/multiqc_report.html")
       fetch_file("/work/.../results/variant_call/final_variants.vcf.gz",
                  "/tmp/variants.vcf.gz")
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -939,6 +1063,7 @@ def fetch_results(
     local_dir: str = "",
     dry_run: bool = False,
     max_size_mb: float = 50.0,
+    system: str = "",
 ) -> str:
     """
     Batch-fetch analysis result files from a remote directory on the HPC cluster
@@ -964,8 +1089,10 @@ def fetch_results(
       fetch_results(remote_dir="/work/.../results/qc/")
       fetch_results(remote_dir="/work/.../results/", pattern="*.csv,*.png")
       fetch_results(remote_dir="/work/.../results/", dry_run=True)
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -1042,6 +1169,7 @@ def submit_analysis(
     partition: str = "normal",
     account: str = "",
     email: str = "",
+    system: str = "",
 ) -> str:
     """
     Write and submit an arbitrary analysis script to the HPC cluster as a SLURM job.
@@ -1054,7 +1182,11 @@ def submit_analysis(
     memory:    memory per node (default: 32G)
     cpus:      CPUs per task (default: 4)
     partition: SLURM partition (default: normal)
-    account:   SLURM account/allocation (defaults to hpc_user if not set)
+    account:   SLURM account/allocation. Defaults to the system's "account"
+               in ~/.tacc_mcp.json; if neither is set the line is omitted
+               and SLURM uses your default allocation.
+    memory:    pass "" to omit --mem (some clusters, e.g. TACC Frontera,
+               reject it because nodes are allocated whole)
     email:     email for job notifications (optional)
 
     Examples:
@@ -1065,28 +1197,32 @@ def submit_analysis(
     \"\"\",
           job_name="flagstat", time="0:30:00", memory="4G", cpus=1
       )
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
     proj = _project()
-    user = _user()
-    acct = account or user
+    acct = account or cfg.get("account", "")
 
-    email_line = f"#SBATCH --mail-user={email}\n#SBATCH --mail-type=END,FAIL" if email else ""
-
-    sbatch_header = textwrap.dedent(f"""
-        #SBATCH --job-name={job_name}
-        #SBATCH --output={proj}/logs/claude_jobs/{job_name}_%j.out
-        #SBATCH --error={proj}/logs/claude_jobs/{job_name}_%j.err
-        #SBATCH --time={time}
-        #SBATCH --mem={memory}
-        #SBATCH --cpus-per-task={cpus}
-        #SBATCH --partition={partition}
-        #SBATCH --account={acct}
-        {email_line}
-    """).strip()
+    directives = [
+        f"#SBATCH --job-name={job_name}",
+        f"#SBATCH --output={proj}/logs/claude_jobs/{job_name}_%j.out",
+        f"#SBATCH --error={proj}/logs/claude_jobs/{job_name}_%j.err",
+        f"#SBATCH --time={time}",
+        f"#SBATCH --cpus-per-task={cpus}",
+        f"#SBATCH --partition={partition}",
+    ]
+    if memory:
+        directives.append(f"#SBATCH --mem={memory}")
+    if acct:
+        directives.append(f"#SBATCH --account={acct}")
+    if email:
+        directives.append(f"#SBATCH --mail-user={email}")
+        directives.append("#SBATCH --mail-type=END,FAIL")
+    sbatch_header = "\n".join(directives)
 
     lines = script.strip().splitlines()
     if lines and lines[0].startswith("#!"):
@@ -1114,7 +1250,7 @@ def submit_analysis(
     script_path = next((l.split("=", 1)[1] for l in out.splitlines() if l.startswith("SCRIPT_PATH=")), "")
 
     return (
-        f"✓  Job submitted to HPC cluster\n"
+        f"✓  Job submitted to HPC cluster ({cfg['name']})\n"
         f"   Job ID   : {job_id}\n"
         f"   Job name : {job_name}\n"
         f"   Script   : {script_path}\n"
@@ -1130,6 +1266,7 @@ def run_remote_script(
     script: str,
     interpreter: str = "bash",
     timeout: int = 120,
+    system: str = "",
 ) -> str:
     """
     Run a short script on the HPC login node and return its output directly.
@@ -1157,8 +1294,10 @@ def run_remote_script(
       run_remote_script(
           \"\"\"samtools flagstat /work/.../results/sample1.bam
     \"\"\")
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
@@ -1181,6 +1320,7 @@ def gwas_top_hits(
     n: int = 50,
     pval_threshold: float = 5e-8,
     pval_col: str = "",
+    system: str = "",
 ) -> str:
     """
     Extract the top GWAS hits from a summary statistics file on the HPC cluster.
@@ -1206,8 +1346,10 @@ def gwas_top_hits(
       gwas_top_hits("/work/.../results/gwas/trait1_chr1.regenie.gz")
       gwas_top_hits("/work/.../results/plink/trait2.assoc.logistic", format="plink")
       gwas_top_hits("/work/.../results/saige/trait3.txt", format="saige", n=100)
+        system: which configured cluster to use (e.g. "ls6", "frontera").
+            Defaults to default_system in ~/.tacc_mcp.json.
     """
-    cfg, err = _require_cfg()
+    cfg, err = _require_cfg(system)
     if err:
         return err
 
