@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Interactive setup for the TACC HPC MCP Server for Bioinformatics.
-Run once per machine — writes ~/.tacc_mcp.json and patches ~/.ssh/config.
+Run once per cluster — writes ~/.tacc_mcp.json and patches ~/.ssh/config.
+Running it again adds another cluster (or updates one) and keeps the rest.
 """
 
 import json
@@ -98,15 +99,53 @@ def find_uv() -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+KNOWN_HOSTS = {
+    "ls6":       "ls6.tacc.utexas.edu",
+    "frontera":  "frontera.tacc.utexas.edu",
+    "stampede3": "stampede3.tacc.utexas.edu",
+    "vista":     "vista.tacc.utexas.edu",
+}
+
+
+def load_config() -> dict:
+    """Load the existing config; a flat single-cluster config becomes one system."""
+    empty = {"default_system": "", "systems": {}}
+    if not CONFIG_PATH.exists():
+        return empty
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text())
+    except Exception:
+        return empty
+    if isinstance(cfg.get("systems"), dict):
+        cfg.setdefault("default_system", "")
+        return cfg
+    if cfg.get("hpc_host") or cfg.get("tacc_host"):
+        print("  Existing single-cluster config found — keeping it as system 'default'.")
+        return {"default_system": "default", "systems": {"default": cfg}}
+    return empty
+
+
 def main() -> None:
     print(BANNER)
+
+    cfg = load_config()
+    systems = cfg["systems"]
+    if systems:
+        print(f"Clusters already in {CONFIG_PATH}: {', '.join(systems)}")
+        print("This run ADDS or UPDATES one cluster — the others are kept.")
+        print()
 
     # ── Gather info ──────────────────────────────────────────────────────
     print("Step 1 — HPC cluster connection details")
     print()
-    hostname = ask("HPC hostname", "ls6.tacc.utexas.edu")
-    user     = ask("Your HPC username")
-    alias    = ask("SSH alias (short name for this cluster)", "tacc")
+    sys_name = ask("Short name for this cluster (e.g. ls6, frontera)",
+                   "ls6" if "ls6" not in systems else "frontera")
+    hostname = ask("HPC hostname", KNOWN_HOSTS.get(sys_name, "ls6.tacc.utexas.edu"))
+    prev_user = next((s.get("hpc_user") or s.get("tacc_user") for s in systems.values()
+                      if s.get("hpc_user") or s.get("tacc_user")), "")
+    user     = ask("Your HPC username", prev_user)
+    alias    = ask("SSH alias (short name for this cluster)",
+                   "tacc" if not systems else sys_name)
 
     print()
     print("Step 2 — Project location on the HPC cluster")
@@ -115,6 +154,7 @@ def main() -> None:
     print()
     project_dir = ask("Absolute path to project on HPC")
     logs_subdir = ask("Subfolder for pipeline run logs (relative to project)", "logs/runs")
+    account     = ask("SLURM allocation for sbatch --account (blank = your default)", " ").strip()
 
     # ── Write SSH config ─────────────────────────────────────────────────
     print()
@@ -122,15 +162,23 @@ def main() -> None:
     patch_ssh_config(alias, hostname, user)
 
     # ── Write ~/.tacc_mcp.json ───────────────────────────────────────────
-    config = {
+    systems[sys_name] = {
         "hpc_host":    alias,
         "hpc_user":    user,
         "project_dir": project_dir,
         "logs_subdir": logs_subdir,
     }
-    CONFIG_PATH.write_text(json.dumps(config, indent=2) + "\n")
+    if account:
+        systems[sys_name]["account"] = account
+    if cfg["default_system"] not in systems:
+        cfg["default_system"] = sys_name
+    elif cfg["default_system"] != sys_name:
+        if ask(f"Make '{sys_name}' the default cluster? (y/n)", "n").lower().startswith("y"):
+            cfg["default_system"] = sys_name
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n")
     print()
     print(f"  Config written to {CONFIG_PATH}")
+    print(f"  Clusters: {', '.join(systems)}  (default: {cfg['default_system']})")
 
     # ── Set up Python environment ────────────────────────────────────────
     print()
